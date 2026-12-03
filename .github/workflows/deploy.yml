@@ -50,8 +50,9 @@ jobs:
       - name: Build static dashboard
         env:
           ATTENDANCE_API_URL: ${{ vars.ATTENDANCE_API_URL }}
-          SUPABASE_URL: ${{ vars.SUPABASE_URL }}
-          SUPABASE_PUBLISHABLE_KEY: ${{ vars.SUPABASE_PUBLISHABLE_KEY }}
+          ATTENDANCE_API_KEY: ${{ vars.ATTENDANCE_API_KEY || vars.SUPABASE_PUBLISHABLE_KEY }}
+          HUB_SUPABASE_URL: ${{ vars.HUB_SUPABASE_URL }}
+          HUB_SUPABASE_PUBLISHABLE_KEY: ${{ vars.HUB_SUPABASE_PUBLISHABLE_KEY }}
           HUB_URL: ${{ vars.HUB_URL || 'https://mazenhero.github.io/gdg-aastmt-hub/' }}
           APP_ENV: Production
         run: npm run build

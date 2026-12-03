@@ -1,4 +1,4 @@
-// API & Auth client for GDG Attendance Tracker (/api/* and optional Supabase Auth).
+// API & Auth client for GDG Attendance Tracker (/api/* and GDG Hub Supabase Auth).
 
 export class ApiError extends Error {
   constructor(message, { status = 0, code = null, details = null, network = false, auth = false } = {}) {
@@ -8,53 +8,207 @@ export class ApiError extends Error {
   }
 }
 
-const AUTH_STORAGE_KEY = 'gdg-attendance-tracker:auth';
+export const AUTH_STORAGE_KEY = 'gdg-aastmt-hub:auth-session-v1';
+const LEGACY_AUTH_STORAGE_KEY = 'gdg-attendance-tracker:auth';
+const AUTH_CHANNEL_NAME = 'gdg-aastmt-hub-auth';
+const DEFAULT_HUB_URL = 'https://mazenhero.github.io/gdg-aastmt-hub/';
+
+export function buildHubSignInUrl(hubUrl, returnUrl = globalThis.location?.href || '') {
+  const baseHub = String(hubUrl || DEFAULT_HUB_URL).trim() || DEFAULT_HUB_URL;
+  let targetHub;
+  try {
+    targetHub = new URL(baseHub, globalThis.location?.href || DEFAULT_HUB_URL);
+  } catch {
+    targetHub = new URL(DEFAULT_HUB_URL);
+  }
+  targetHub.hash = '';
+
+  let cleanReturn = '';
+  if (returnUrl) {
+    try {
+      const parsedReturn = new URL(String(returnUrl), globalThis.location?.href || DEFAULT_HUB_URL);
+      parsedReturn.hash = '';
+      for (const sensitiveKey of [
+        'access_token',
+        'refresh_token',
+        'token',
+        'id_token',
+        'provider_token',
+        'error_description',
+        'expires_in',
+        'expires_at',
+        'type',
+      ]) {
+        parsedReturn.searchParams.delete(sensitiveKey);
+      }
+      cleanReturn = parsedReturn.toString();
+    } catch {
+      cleanReturn = String(returnUrl).split('#')[0];
+    }
+  }
+
+  if (cleanReturn) {
+    targetHub.searchParams.set('returnTo', cleanReturn);
+  }
+  return targetHub.toString();
+}
 
 export function createApiClient({
   baseUrl = '',
+  attendanceApiKey = '',
   supabaseUrl = '',
   supabaseKey = '',
   storage = globalThis.localStorage,
   fetchImpl = globalThis.fetch?.bind(globalThis),
   timeoutMs = 20000,
+  broadcastChannelFactory = typeof globalThis.BroadcastChannel === 'function'
+    ? (name) => new globalThis.BroadcastChannel(name)
+    : null,
+  locks = globalThis.navigator?.locks || null,
+  windowObj = globalThis,
 } = {}) {
   const base = String(baseUrl || '').replace(/\/+$/, '');
+  const apiKey = String(attendanceApiKey || '').trim();
   const sbBase = String(supabaseUrl || '').replace(/\/+$/, '');
   const sbKey = String(supabaseKey || '').trim();
   const isSupabaseAuth = Boolean(sbBase && sbKey);
+
+  if (isSupabaseAuth) {
+    try {
+      storage?.removeItem(LEGACY_AUTH_STORAGE_KEY);
+    } catch {
+      /* ignore private-mode storage errors */
+    }
+  }
 
   let session = readSession();
   let refreshing = null;
   const listeners = new Set();
 
+  let channel = null;
+  if (broadcastChannelFactory) {
+    try {
+      channel = broadcastChannelFactory(AUTH_CHANNEL_NAME);
+    } catch {
+      channel = null;
+    }
+  }
+
+  function normalizeStoredSession(rawObj) {
+    if (!rawObj || typeof rawObj !== 'object') return null;
+    const token =
+      typeof rawObj.access_token === 'string' && rawObj.access_token
+        ? rawObj.access_token
+        : typeof rawObj.token === 'string' && rawObj.token
+          ? rawObj.token
+          : null;
+    if (!token) return null;
+    return {
+      access_token: token,
+      token,
+      refresh_token: rawObj.refresh_token || null,
+      expires_at: rawObj.expires_at ?? null,
+      user: rawObj.user ?? null,
+    };
+  }
+
   function readSession() {
     try {
       const raw = storage?.getItem(AUTH_STORAGE_KEY);
       if (!raw) return null;
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed.token === 'string' ? parsed : null;
+      return normalizeStoredSession(JSON.parse(raw));
     } catch {
       return null;
     }
   }
 
-  function writeSession(next) {
-    session = next;
+  function notifyListeners() {
+    listeners.forEach((fn) => fn(session));
+  }
+
+  function writeSession(next, { broadcast = true } = {}) {
+    const normalized = normalizeStoredSession(next);
+    session = normalized;
     try {
-      if (next) {
-        storage?.setItem(AUTH_STORAGE_KEY, JSON.stringify(next));
+      if (normalized) {
+        const persisted = {
+          access_token: normalized.access_token,
+          refresh_token: normalized.refresh_token,
+          expires_at: normalized.expires_at,
+          user: normalized.user,
+        };
+        storage?.setItem(AUTH_STORAGE_KEY, JSON.stringify(persisted));
       } else {
         storage?.removeItem(AUTH_STORAGE_KEY);
+        storage?.removeItem(LEGACY_AUTH_STORAGE_KEY);
       }
     } catch {
       /* ignore private-mode storage errors */
     }
-    listeners.forEach((fn) => fn(session));
+
+    if (broadcast && channel) {
+      try {
+        channel.postMessage({
+          type: normalized ? 'session' : 'signout',
+          session: normalized
+            ? {
+                access_token: normalized.access_token,
+                refresh_token: normalized.refresh_token,
+                expires_at: normalized.expires_at,
+                user: normalized.user,
+              }
+            : null,
+        });
+      } catch {
+        /* ignore closed channel */
+      }
+    }
+    notifyListeners();
+  }
+
+  function syncFromExternal(nextRaw) {
+    const normalized = normalizeStoredSession(nextRaw);
+    const prevToken = session?.access_token || null;
+    const nextToken = normalized?.access_token || null;
+    const prevUserId = session?.user?.user_id || null;
+    const nextUserId = normalized?.user?.user_id || null;
+    if (prevToken === nextToken && prevUserId === nextUserId && Boolean(session) === Boolean(normalized)) {
+      return;
+    }
+    session = normalized;
+    notifyListeners();
+  }
+
+  if (windowObj && typeof windowObj.addEventListener === 'function') {
+    windowObj.addEventListener('storage', (event) => {
+      if (event?.key === AUTH_STORAGE_KEY || event?.key === null) {
+        syncFromExternal(readSession());
+      }
+    });
+  }
+
+  if (channel) {
+    const onMessage = (event) => {
+      const msg = event?.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'signout') {
+        syncFromExternal(null);
+      } else if (msg.type === 'session') {
+        syncFromExternal(readSession() || msg.session);
+      }
+    };
+    if (typeof channel.addEventListener === 'function') {
+      channel.addEventListener('message', onMessage);
+    } else {
+      channel.onmessage = onMessage;
+    }
   }
 
   function normalizeSupabaseSession(data, existingUser = null) {
+    const token = data.access_token || data.token;
     return {
-      token: data.access_token,
+      access_token: token,
+      token,
       refresh_token: data.refresh_token || session?.refresh_token || null,
       expires_at:
         Number(data.expires_at) ||
@@ -123,17 +277,39 @@ export function createApiClient({
     return data;
   }
 
+  async function runWithRefreshLock(fn) {
+    if (locks && typeof locks.request === 'function') {
+      return locks.request('gdg-aastmt-hub-refresh', fn);
+    }
+    return fn();
+  }
+
   async function refreshSession() {
     if (!isSupabaseAuth || !session?.refresh_token) {
       throw new ApiError('Session expired. Please sign in again.', { status: 401, auth: true });
     }
-    refreshing ??= authRequest('/auth/v1/token?grant_type=refresh_token', {
-      body: { refresh_token: session.refresh_token },
-    })
-      .then((data) => {
-        writeSession(normalizeSupabaseSession(data, session?.user));
+    refreshing ??= runWithRefreshLock(async () => {
+      const latest = readSession();
+      if (
+        latest?.access_token &&
+        latest.access_token !== session?.access_token &&
+        (!latest.expires_at || latest.expires_at - 60 >= Date.now() / 1000)
+      ) {
+        writeSession(latest, { broadcast: false });
         return session;
-      })
+      }
+
+      const refreshToken = latest?.refresh_token || session?.refresh_token;
+      if (!refreshToken) {
+        throw new ApiError('Session expired. Please sign in again.', { status: 401, auth: true });
+      }
+
+      const data = await authRequest('/auth/v1/token?grant_type=refresh_token', {
+        body: { refresh_token: refreshToken },
+      });
+      writeSession(normalizeSupabaseSession(data, latest?.user ?? session?.user));
+      return session;
+    })
       .catch((err) => {
         if (!err.network) writeSession(null);
         throw err.network
@@ -148,21 +324,32 @@ export function createApiClient({
 
   async function request(path, { method = 'GET', body, headers: extraHeaders = {}, skipAuth = false } = {}) {
     if (!skipAuth && isSupabaseAuth && session?.expires_at && session.expires_at - 60 < Date.now() / 1000) {
+      if (session?.refresh_token) {
+        await refreshSession();
+      }
+    }
+
+    const sendRequest = async () => {
+      const headers = { ...extraHeaders };
+      if (body !== undefined && !(body instanceof FormData)) {
+        headers['Content-Type'] = headers['Content-Type'] || 'application/json';
+      }
+      const targetApiKey = apiKey || sbKey;
+      if (targetApiKey) {
+        headers.apikey = targetApiKey;
+      }
+      if (!skipAuth && session?.token) {
+        headers.Authorization = `Bearer ${session.token}`;
+      }
+      return rawFetch(`${base}${path}`, { method, body, headers });
+    };
+
+    let { res, data } = await sendRequest();
+
+    if (res.status === 401 && !skipAuth && isSupabaseAuth && session?.refresh_token) {
       await refreshSession();
+      ({ res, data } = await sendRequest());
     }
-
-    const headers = { ...extraHeaders };
-    if (body !== undefined && !(body instanceof FormData)) {
-      headers['Content-Type'] = headers['Content-Type'] || 'application/json';
-    }
-    if (sbKey) {
-      headers.apikey = sbKey;
-    }
-    if (!skipAuth && session?.token) {
-      headers.Authorization = `Bearer ${session.token}`;
-    }
-
-    const { res, data } = await rawFetch(`${base}${path}`, { method, body, headers });
 
     if (res.status === 401) {
       if (!skipAuth) {
@@ -236,37 +423,8 @@ export function createApiClient({
       if (!data?.token || !data?.user) {
         throw new ApiError('Invalid sign-in response from server.');
       }
-      writeSession({ token: data.token, user: data.user });
+      writeSession({ access_token: data.token, user: data.user });
       return session;
-    },
-    async signUp(email, password, redirectTo = '') {
-      if (!isSupabaseAuth) {
-        throw new ApiError('Self-registration is only available with Supabase authentication.');
-      }
-      const query = redirectTo ? `?redirect_to=${encodeURIComponent(redirectTo)}` : '';
-      const data = await authRequest(`/auth/v1/signup${query}`, {
-        body: { email: String(email || '').trim(), password: String(password || '') },
-      });
-      if (data?.access_token) {
-        writeSession(normalizeSupabaseSession(data));
-        try {
-          await me();
-        } catch (err) {
-          writeSession(null);
-          throw err;
-        }
-        return { session, confirmationRequired: false };
-      }
-      return { session: null, confirmationRequired: true };
-    },
-    async requestPasswordReset(email, redirectTo = '') {
-      if (!isSupabaseAuth) {
-        throw new ApiError('Password reset is managed through Supabase authentication.');
-      }
-      const query = redirectTo ? `?redirect_to=${encodeURIComponent(redirectTo)}` : '';
-      await authRequest(`/auth/v1/recover${query}`, {
-        body: { email: String(email || '').trim() },
-      });
     },
     consumeUrlSession(hash) {
       const params = new URLSearchParams(String(hash || '').replace(/^#/, ''));

@@ -14,9 +14,14 @@ const config = {
   apiUrl:
     process.env.ATTENDANCE_API_URL ||
     'https://qmlqxpjglqwvsyhakzmv.supabase.co/functions/v1/attendance-api',
-  supabaseUrl: process.env.SUPABASE_URL || 'https://qmlqxpjglqwvsyhakzmv.supabase.co',
+  attendanceApiKey:
+    process.env.ATTENDANCE_API_KEY ||
+    process.env.SUPABASE_PUBLISHABLE_KEY ||
+    'sb_publishable_wouiQKZATOKEcOJnvuSPiw_WlS6te_9',
+  supabaseUrl: process.env.HUB_SUPABASE_URL || 'https://chrtqjkiisonqyfovcih.supabase.co',
   supabaseKey:
-    process.env.SUPABASE_PUBLISHABLE_KEY || 'sb_publishable_wouiQKZATOKEcOJnvuSPiw_WlS6te_9',
+    process.env.HUB_SUPABASE_PUBLISHABLE_KEY ||
+    'sb_publishable_zvszN9bdzb_WlrkhrKlzug_bR9xamoX',
   hubUrl: process.env.HUB_URL || 'https://mazenhero.github.io/gdg-aastmt-hub/',
   environment: process.env.APP_ENV || 'Production',
   googleSheetId: '1q-JL4tmF_ZGtV3y5Ai5ZfZowXfgQgRQJ4797pWYRX50',

@@ -1,6 +1,6 @@
 // Main entry point for the GDG Attendance Tracker staff dashboard.
 
-import { createApiClient } from './api.js';
+import { buildHubSignInUrl, createApiClient } from './api.js';
 import {
   renderAttendanceToolbar,
   renderAttendanceView,
@@ -20,6 +20,7 @@ const THEME_STORAGE_KEY = 'gdg-app-theme';
 
 const config = {
   apiUrl: '',
+  attendanceApiKey: '',
   supabaseUrl: '',
   supabaseKey: '',
   hubUrl: 'https://mazenhero.github.io/gdg-aastmt-hub/',
@@ -32,6 +33,7 @@ const config = {
 
 const api = createApiClient({
   baseUrl: config.apiUrl,
+  attendanceApiKey: config.attendanceApiKey,
   supabaseUrl: config.supabaseUrl,
   supabaseKey: config.supabaseKey,
 });
@@ -72,8 +74,51 @@ const state = {
     fileName: 'roster.csv',
     preview: null,
   },
+  accessErrorBanner: '',
   loading: false,
 };
+
+let requestedTrackParam = (() => {
+  try {
+    return new URLSearchParams(globalThis.location?.search || '').get('track')?.trim() || '';
+  } catch {
+    return '';
+  }
+})();
+
+let redirectingToHub = false;
+
+function isLocalDevMode() {
+  return config.environment === 'Local dev' || Boolean(config.devMode);
+}
+
+function hasStaffAccess(user) {
+  if (!user) return false;
+  return user.has_staff_access !== false && user.role !== null;
+}
+
+function clearWorkspaceState() {
+  state.user = null;
+  state.period = null;
+  state.tracks = [];
+  state.attendanceData = null;
+  state.rosterData = null;
+  state.deliveries = [];
+  state.dispatchPreview = null;
+  state.dismissalReviews = [];
+  state.dismissalPreview = null;
+  state.auditLogs = [];
+  state.accessErrorBanner = '';
+}
+
+function redirectToHubSignIn() {
+  if (isLocalDevMode() || redirectingToHub) return;
+  const targetUrl = buildHubSignInUrl(config.hubUrl, globalThis.location?.href || '');
+  if (globalThis.location && typeof globalThis.location.replace === 'function') {
+    redirectingToHub = true;
+    globalThis.location.replace(targetUrl);
+  }
+}
 
 function applyTheme(theme) {
   const mode = theme === 'dark' ? 'dark' : 'light';
@@ -173,16 +218,19 @@ function renderHeaderUser() {
     els.headerUser.innerHTML = '';
     return;
   }
+  const roleLabel = hasStaffAccess(state.user) ? (state.user.role || 'staff') : 'No access';
   els.headerUser.hidden = false;
   els.headerUser.innerHTML = `
     <span class="small" style="font-weight:600;">${escapeHtml(state.user.display_name || state.user.email)}</span>
-    <span class="role-pill">${escapeHtml(state.user.role || 'staff')}</span>
+    <span class="role-pill">${escapeHtml(roleLabel)}</span>
     <button id="signout-btn" class="quiet small-btn" type="button">Sign out</button>
   `;
   els.headerUser.querySelector('#signout-btn')?.addEventListener('click', async () => {
     await api.signOut();
-    state.user = null;
-    state.attendanceData = null;
+    clearWorkspaceState();
+    if (!isLocalDevMode()) {
+      redirectToHubSignIn();
+    }
     renderApp();
   });
 }
@@ -191,15 +239,31 @@ function renderBanners() {
   if (!els.banners) return;
   els.banners.innerHTML = '';
 
-  if (config.environment === 'Local dev' || config.devMode) {
+  if (isLocalDevMode()) {
     const devBanner = document.createElement('div');
     devBanner.className = 'banner warn';
     devBanner.innerHTML = '<span><strong>Local dev mode</strong> — connected to local server with dev auth helpers enabled.</span>';
     els.banners.append(devBanner);
   }
 
+  if (state.accessErrorBanner) {
+    const errBanner = document.createElement('div');
+    errBanner.className = 'banner danger';
+    errBanner.innerHTML = `
+      <span>${escapeHtml(state.accessErrorBanner)}</span>
+      <div class="banner-actions">
+        <button id="dismiss-access-banner" class="quiet small-btn" type="button">Dismiss</button>
+      </div>
+    `;
+    errBanner.querySelector('#dismiss-access-banner')?.addEventListener('click', () => {
+      state.accessErrorBanner = '';
+      renderBanners();
+    });
+    els.banners.append(errBanner);
+  }
+
   const selectedTrack = getSelectedTrack();
-  if (state.user && selectedTrack?.email_paused) {
+  if (state.user && hasStaffAccess(state.user) && selectedTrack?.email_paused) {
     const pausedBanner = renderTrackPausedBanner(selectedTrack);
     if (pausedBanner) els.banners.append(pausedBanner);
   }
@@ -207,7 +271,7 @@ function renderBanners() {
 
 function renderNav() {
   if (!els.nav) return;
-  if (!state.user) {
+  if (!state.user || !hasStaffAccess(state.user)) {
     els.nav.hidden = true;
     els.nav.innerHTML = '';
     return;
@@ -233,10 +297,76 @@ function renderNav() {
   });
 }
 
+function renderNoStaffAccess() {
+  const card = document.createElement('section');
+  card.className = 'panel auth-card stack';
+  const hubUrl = String(config.hubUrl || 'https://mazenhero.github.io/gdg-aastmt-hub/');
+  const identity = state.user?.display_name
+    ? `${state.user.display_name} (${state.user.email || ''})`
+    : (state.user?.email || 'Signed-in account');
+
+  card.innerHTML = `
+    <div>
+      <div class="spectrum"><i></i><i></i><i></i><i></i></div>
+      <h1>No staff access assigned</h1>
+      <p class="muted" style="margin:0;">
+        Signed in as <strong>${escapeHtml(identity)}</strong>.
+        Ask Operations to assign you a track from GDG Hub, then refresh or check access again.
+      </p>
+    </div>
+    <div class="row-wrap">
+      <a class="btn primary" href="${escapeHtml(hubUrl)}">Back to Hub</a>
+      <button id="no-access-refresh-btn" class="secondary" type="button">Check access again</button>
+      <button id="no-access-signout-btn" class="quiet" type="button">Sign out</button>
+    </div>
+  `;
+
+  card.querySelector('#no-access-refresh-btn')?.addEventListener('click', async () => {
+    try {
+      state.accessErrorBanner = '';
+      state.user = await api.me();
+      if (hasStaffAccess(state.user)) {
+        await bootstrapWorkspace();
+      }
+    } catch (err) {
+      await handleApiFailure(err, { fallbackMessage: 'Could not refresh permissions.' });
+    }
+    renderApp();
+  });
+
+  card.querySelector('#no-access-signout-btn')?.addEventListener('click', async () => {
+    await api.signOut();
+    clearWorkspaceState();
+    if (!isLocalDevMode()) {
+      redirectToHubSignIn();
+    }
+    renderApp();
+  });
+
+  return card;
+}
+
 function renderSignIn() {
   const card = document.createElement('section');
   card.className = 'panel auth-card stack';
-  const showDevQuickFill = config.environment === 'Local dev' || Boolean(config.devMode);
+
+  if (!isLocalDevMode()) {
+    const hubSignInUrl = buildHubSignInUrl(config.hubUrl, globalThis.location?.href || '');
+    card.innerHTML = `
+      <div>
+        <div class="spectrum"><i></i><i></i><i></i><i></i></div>
+        <h1 id="auth-heading">GDG Hub Sign-In Required</h1>
+        <p id="auth-subtitle" class="muted" style="margin:0;">
+          Redirecting to GDG Hub sign-in… Sign in through GDG Hub with your chapter account to open the Attendance Tracker.
+        </p>
+      </div>
+      <div class="row-wrap">
+        <a id="hub-signin-link" class="btn primary" href="${escapeHtml(hubSignInUrl)}">Continue to GDG Hub Sign-In</a>
+      </div>
+    `;
+    return card;
+  }
+
   const devAccounts = Array.isArray(config.devAccounts) && config.devAccounts.length > 0
     ? config.devAccounts.filter((a) => a.role)
     : [
@@ -249,7 +379,7 @@ function renderSignIn() {
       <div class="spectrum"><i></i><i></i><i></i><i></i></div>
       <h1 id="auth-heading">Staff Sign In</h1>
       <p id="auth-subtitle" class="muted" style="margin:0;">
-        Sign in with your GDG AASTMT staff account to review track attendance, missing records, and automated warnings.
+        Local dev sign-in for GDG AASTMT Attendance Tracker.
       </p>
     </div>
     <form id="signin-form" class="stack">
@@ -263,72 +393,24 @@ function renderSignIn() {
       </label>
       <button id="signin-submit" class="primary" type="submit">Sign In</button>
     </form>
-    ${api.isSupabaseAuth && !showDevQuickFill ? `
-      <div class="between-wrap small">
-        <button id="toggle-signup-mode" class="quiet small-btn" type="button">First time? Create account</button>
-        <button id="forgot-password-btn" class="quiet small-btn" type="button">Forgot / Reset password</button>
+    <div class="subcard">
+      <span class="small muted"><strong>Local Dev Quick-Fill</strong></span>
+      <div class="row-wrap">
+        ${devAccounts.map((acc) => `
+          <button class="secondary small-btn dev-fill-btn" data-email="${escapeHtml(acc.email)}" type="button">
+            Fill ${escapeHtml(acc.name || acc.role)}
+          </button>
+        `).join('')}
       </div>
-    ` : ''}
-    ${showDevQuickFill ? `
-      <div class="subcard">
-        <span class="small muted"><strong>Local Dev Quick-Fill</strong></span>
-        <div class="row-wrap">
-          ${devAccounts.map((acc) => `
-            <button class="secondary small-btn dev-fill-btn" data-email="${escapeHtml(acc.email)}" type="button">
-              Fill ${escapeHtml(acc.name || acc.role)}
-            </button>
-          `).join('')}
-        </div>
-      </div>
-    ` : ''}
+    </div>
   `;
 
-  let signUpMode = false;
-  if (api.isSupabaseAuth && !showDevQuickFill) {
-    card.querySelector('#toggle-signup-mode')?.addEventListener('click', () => {
-      signUpMode = !signUpMode;
-      const heading = card.querySelector('#auth-heading');
-      const subtitle = card.querySelector('#auth-subtitle');
-      const submitBtn = card.querySelector('#signin-submit');
-      const toggleBtn = card.querySelector('#toggle-signup-mode');
-      const pwInput = card.querySelector('#signin-password');
-      if (heading) heading.textContent = signUpMode ? 'Create Staff Password' : 'Staff Sign In';
-      if (subtitle) {
-        subtitle.textContent = signUpMode
-          ? 'Use the email already authorized by GDG AASTMT Operations to set your password.'
-          : 'Sign in with your GDG AASTMT staff account to review track attendance, missing records, and automated warnings.';
-      }
-      if (submitBtn) submitBtn.textContent = signUpMode ? 'Create Account' : 'Sign In';
-      if (toggleBtn) toggleBtn.textContent = signUpMode ? 'Already have a password? Sign In' : 'First time? Create account';
-      if (pwInput) pwInput.setAttribute('autocomplete', signUpMode ? 'new-password' : 'current-password');
+  card.querySelectorAll('.dev-fill-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      card.querySelector('#signin-email').value = btn.dataset.email || '';
+      card.querySelector('#signin-password').value = 'attendance-demo';
     });
-
-    card.querySelector('#forgot-password-btn')?.addEventListener('click', async () => {
-      const emailInput = card.querySelector('#signin-email');
-      const email = String(emailInput?.value || '').trim();
-      if (!email) {
-        showToast('Enter your staff email first, then click Forgot / Reset password.', 'error');
-        emailInput?.focus();
-        return;
-      }
-      try {
-        const redirectTo = globalThis.location?.href?.split('#')[0] || '';
-        await api.requestPasswordReset(email, redirectTo);
-        showToast(`Password reset email sent to ${email}.`, 'success');
-      } catch (err) {
-        showToast(err.message || 'Could not send reset email.', 'error');
-      }
-    });
-  }
-
-  if (showDevQuickFill) {
-    card.querySelectorAll('.dev-fill-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        card.querySelector('#signin-email').value = btn.dataset.email || '';
-        card.querySelector('#signin-password').value = 'attendance-demo';
-      });
-    });
-  }
+  });
 
   card.querySelector('#signin-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -338,22 +420,10 @@ function renderSignIn() {
     const password = String(fd.get('password') || '');
     if (btn) btn.disabled = true;
     try {
-      if (signUpMode) {
-        const redirectTo = globalThis.location?.href?.split('#')[0] || '';
-        const res = await api.signUp(email, password, redirectTo);
-        if (res.confirmationRequired) {
-          showToast(`Check ${email} to confirm your account, then sign in.`, 'success');
-        } else {
-          state.user = res.session.user;
-          await bootstrapWorkspace();
-          showToast(`Account created and signed in as ${state.user.display_name || state.user.email}.`, 'success');
-        }
-      } else {
-        const session = await api.signIn(email, password);
-        state.user = session.user;
-        await bootstrapWorkspace();
-        showToast(`Signed in as ${state.user.display_name || state.user.email}.`, 'success');
-      }
+      const session = await api.signIn(email, password);
+      state.user = session.user;
+      await bootstrapWorkspace();
+      showToast(`Signed in as ${state.user.display_name || state.user.email}.`, 'success');
     } catch (err) {
       showToast(err.message || 'Sign-in failed.', 'error');
     } finally {
@@ -369,6 +439,18 @@ async function loadTracks() {
   const res = await api.request('/api/tracks');
   state.period = res.period || null;
   state.tracks = Array.isArray(res.tracks) ? res.tracks : [];
+  if (requestedTrackParam) {
+    const matched = state.tracks.find(
+      (t) =>
+        t.id === requestedTrackParam ||
+        String(t.slug || '').toLowerCase() === requestedTrackParam.toLowerCase(),
+    );
+    requestedTrackParam = '';
+    if (matched) {
+      state.workspace = workspaceStore.save({ trackId: matched.id });
+      return;
+    }
+  }
   const current = getSelectedTrack();
   if (current && current.id !== state.workspace.trackId) {
     state.workspace = workspaceStore.save({ trackId: current.id });
@@ -385,8 +467,48 @@ async function loadAttendanceForSelectedTrack() {
   state.attendanceData = await api.request(`/api/tracks/${encodeURIComponent(track.id)}/attendance?q=${q}`);
 }
 
-async function loadActiveTabData() {
-  if (!state.user) return;
+async function handleApiFailure(err, { fallbackMessage = 'Failed to load data.', allowRetry = true } = {}) {
+  if (err?.auth || err?.status === 401) {
+    clearWorkspaceState();
+    showToast(err.message || 'Session expired. Please sign in again.', 'error');
+    if (!isLocalDevMode()) {
+      redirectToHubSignIn();
+    }
+    renderApp();
+    return;
+  }
+
+  if (err?.status === 403) {
+    const msg = err.message || 'Access denied.';
+    state.attendanceData = null;
+    state.accessErrorBanner = msg;
+    showToast(msg, 'error');
+    try {
+      state.user = await api.me();
+      if (hasStaffAccess(state.user)) {
+        await loadTracks();
+        if (allowRetry && getSelectedTrack()) {
+          await loadActiveTabData({ allowRetry: false });
+        }
+      } else {
+        state.tracks = [];
+        state.attendanceData = null;
+      }
+    } catch (meErr) {
+      if (meErr?.auth || meErr?.status === 401) {
+        clearWorkspaceState();
+        if (!isLocalDevMode()) redirectToHubSignIn();
+      }
+    }
+    renderApp();
+    return;
+  }
+
+  showToast(err?.message || fallbackMessage, 'error');
+}
+
+async function loadActiveTabData({ allowRetry = true } = {}) {
+  if (!state.user || !hasStaffAccess(state.user)) return;
   const tab = state.workspace.tab;
   const track = getSelectedTrack();
 
@@ -409,16 +531,22 @@ async function loadActiveTabData() {
       state.auditLogs = res.logs || [];
     }
   } catch (err) {
-    if (err.auth) {
-      state.user = null;
-    }
-    showToast(err.message || 'Failed to load data.', 'error');
+    await handleApiFailure(err, { fallbackMessage: 'Failed to load data.', allowRetry });
   }
 }
 
 async function bootstrapWorkspace() {
-  await loadTracks();
-  await loadActiveTabData();
+  if (!hasStaffAccess(state.user)) {
+    state.tracks = [];
+    state.attendanceData = null;
+    return;
+  }
+  try {
+    await loadTracks();
+    await loadActiveTabData();
+  } catch (err) {
+    await handleApiFailure(err, { fallbackMessage: 'Failed to load workspace.' });
+  }
 }
 
 function renderTrackToolbarIfNeeded() {
@@ -431,6 +559,7 @@ function renderTrackToolbarIfNeeded() {
     period: state.period,
     query: state.workspace.query,
     onTrackChange: async (trackId) => {
+      state.accessErrorBanner = '';
       state.workspace = workspaceStore.save({ trackId });
       state.syncState.lastResult = null;
       state.syncState.firstImportDryRun = null;
@@ -442,15 +571,24 @@ function renderTrackToolbarIfNeeded() {
     onSearchChange: async (query) => {
       state.workspace = workspaceStore.save({ query });
       if (state.workspace.tab === 'attendance' || state.workspace.tab === 'missing') {
-        await loadAttendanceForSelectedTrack().catch((err) => showToast(err.message, 'error'));
-        renderApp();
+        try {
+          await loadAttendanceForSelectedTrack();
+          renderApp();
+        } catch (err) {
+          await handleApiFailure(err, { fallbackMessage: 'Search failed.' });
+        }
       }
     },
     onRefresh: async () => {
-      await loadTracks().catch((err) => showToast(err.message, 'error'));
-      await loadActiveTabData();
-      renderApp();
-      showToast('Refreshed.', 'success');
+      try {
+        state.accessErrorBanner = '';
+        await loadTracks();
+        await loadActiveTabData();
+        renderApp();
+        showToast('Refreshed.', 'success');
+      } catch (err) {
+        await handleApiFailure(err, { fallbackMessage: 'Refresh failed.' });
+      }
     },
   });
 }
@@ -465,6 +603,11 @@ function renderApp() {
 
   if (!state.user) {
     els.main.append(renderSignIn());
+    return;
+  }
+
+  if (!hasStaffAccess(state.user)) {
+    els.main.append(renderNoStaffAccess());
     return;
   }
 
@@ -797,6 +940,19 @@ async function init() {
     els.backToHub.href = config.hubUrl;
   }
 
+  api.onChange((nextSession) => {
+    if (!nextSession && state.user) {
+      clearWorkspaceState();
+      if (!isLocalDevMode()) {
+        redirectToHubSignIn();
+      }
+      renderApp();
+    } else if (nextSession?.user && state.user && nextSession.user.user_id !== state.user.user_id) {
+      state.user = nextSession.user;
+      bootstrapWorkspace().catch(() => {}).finally(() => renderApp());
+    }
+  });
+
   let needsPasswordPrompt = false;
   if (api.isSupabaseAuth && globalThis.location?.hash) {
     const urlRes = api.consumeUrlSession(globalThis.location.hash);
@@ -813,11 +969,21 @@ async function init() {
   if (api.session?.token) {
     try {
       state.user = await api.me();
-      await bootstrapWorkspace();
+      if (hasStaffAccess(state.user)) {
+        await bootstrapWorkspace();
+      } else {
+        state.tracks = [];
+        state.attendanceData = null;
+      }
     } catch (err) {
-      state.user = null;
+      clearWorkspaceState();
       if (err?.message) showToast(err.message, 'error');
+      if (!isLocalDevMode() && !api.session?.token) {
+        redirectToHubSignIn();
+      }
     }
+  } else if (!isLocalDevMode()) {
+    redirectToHubSignIn();
   }
   renderApp();
   if (needsPasswordPrompt && state.user) {

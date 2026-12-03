@@ -138,9 +138,16 @@ export async function startServer({
   sheetsClient: providedSheetsClient,
   syncIntervalMs = 0,
   quiet = false,
+  hubAuth = false,
+  verifyHubToken = null,
+  hubSupabaseUrl = process.env.HUB_SUPABASE_URL || 'https://chrtqjkiisonqyfovcih.supabase.co',
+  hubSupabaseKey = process.env.HUB_SUPABASE_PUBLISHABLE_KEY || 'sb_publishable_zvszN9bdzb_WlrkhrKlzug_bR9xamoX',
 } = {}) {
   const db = await createDatabase({ dataDir });
   const isDevMode = process.env.NODE_ENV !== 'production';
+  const useHubAuth = Boolean(hubAuth || typeof verifyHubToken === 'function');
+  const hubBase = String(hubSupabaseUrl || '').replace(/\/+$/, '');
+  const hubKey = String(hubSupabaseKey || '').trim();
   if (isDevMode) {
     await seedDevStaff(db);
   }
@@ -167,7 +174,171 @@ export async function startServer({
   const jwtSecret = process.env.AUTH_JWT_SECRET || process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
   const expectedPassword = process.env.DEV_STAFF_PASSWORD || DEV_PASSWORD;
 
+  async function syncHubStaffRow({ userId, email, displayName, isOperations, isActiveStaff }) {
+    if (!isActiveStaff) {
+      await db
+        .query(
+          `update public.staff
+           set active = false, updated_at = now()
+           where active = true and (user_id = $1 or lower(email) = $2)`,
+          [userId, email],
+        )
+        .catch(() => {});
+      return;
+    }
+
+    const nextRole = isOperations ? 'operations' : 'instructor';
+    await db.transaction(async (client) => {
+      await client.query(
+        `update public.staff
+         set email = 'legacy+' || user_id::text || '@gdg-aastmt.invalid',
+             active = false,
+             updated_at = now()
+         where lower(email) = $1 and user_id <> $2`,
+        [email, userId],
+      );
+      await client.query(
+        `insert into public.staff (user_id, email, display_name, role, active, updated_at)
+         values ($1, $2, $3, $4, true, now())
+         on conflict (user_id) do update
+           set email = excluded.email,
+               display_name = excluded.display_name,
+               role = excluded.role,
+               active = true,
+               updated_at = now()`,
+        [userId, email, displayName, nextRole],
+      );
+    });
+  }
+
+  async function resolveHubPayload(token) {
+    if (typeof verifyHubToken === 'function') {
+      return await verifyHubToken(token);
+    }
+
+    let userRes;
+    try {
+      userRes = await fetch(`${hubBase}/auth/v1/user`, {
+        headers: {
+          apikey: hubKey,
+          Authorization: `Bearer ${token}`,
+        },
+      });
+    } catch {
+      throw Object.assign(new Error('Unable to reach GDG Hub authentication service'), { statusCode: 502 });
+    }
+    if (!userRes.ok) {
+      throw Object.assign(new Error('Invalid or expired session'), { statusCode: 401 });
+    }
+    const authUser = await userRes.json().catch(() => null);
+    if (!authUser?.id || !authUser?.email_confirmed_at || !String(authUser?.email || '').trim()) {
+      throw Object.assign(new Error('Signed-in account has no verified email'), { statusCode: 403 });
+    }
+
+    let rpcRes;
+    try {
+      rpcRes = await fetch(`${hubBase}/rest/v1/rpc/my_hub_access`, {
+        method: 'POST',
+        headers: {
+          apikey: hubKey,
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: '{}',
+      });
+    } catch {
+      throw Object.assign(new Error('Unable to verify GDG Hub staff permissions'), { statusCode: 502 });
+    }
+    if (!rpcRes.ok) {
+      throw Object.assign(new Error(`Failed to verify GDG Hub permissions (${rpcRes.status})`), { statusCode: 502 });
+    }
+    const rawRpc = await rpcRes.json().catch(() => null);
+    const hubAccess = Array.isArray(rawRpc) ? rawRpc[0] : rawRpc;
+    return { authUser, hubAccess };
+  }
+
+  async function authenticateHub(req) {
+    const auth = req.headers.authorization || '';
+    const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+    if (!token) return { errorStatus: 401, error: 'Authentication required' };
+
+    let payload;
+    try {
+      payload = await resolveHubPayload(token);
+    } catch (err) {
+      return {
+        errorStatus: err?.statusCode || 502,
+        error: err?.message || 'Failed to verify Hub session',
+        code: err?.code || null,
+      };
+    }
+
+    if (!payload) {
+      return { errorStatus: 401, error: 'Invalid or expired session' };
+    }
+    if (payload.errorStatus) {
+      return payload;
+    }
+
+    const authUser = payload.authUser || payload.user || null;
+    const hubAccess = payload.hubAccess || payload;
+    const authEmail = String(authUser?.email || '').trim().toLowerCase();
+    if (!authUser?.id || !authUser?.email_confirmed_at || !authEmail) {
+      return { errorStatus: 403, error: 'Signed-in account has no verified email' };
+    }
+    if (!hubAccess || typeof hubAccess !== 'object') {
+      return { errorStatus: 502, error: 'Invalid GDG Hub permissions response' };
+    }
+
+    const isOperations = Boolean(hubAccess.is_operations);
+    const isActiveStaff = Boolean(hubAccess.is_active_staff);
+    const assignedTracks = Array.isArray(hubAccess.assigned_tracks) ? hubAccess.assigned_tracks : [];
+    const assignedTrackSlugs = new Set(
+      assignedTracks.map((t) => String(t?.slug || '').toLowerCase()).filter(Boolean),
+    );
+    const assignedTrackIds = new Set(
+      assignedTracks.map((t) => String(t?.attendance_track_id || '')).filter(Boolean),
+    );
+    const hasAttendanceAccess =
+      isOperations || (isActiveStaff && (assignedTrackSlugs.size > 0 || assignedTrackIds.size > 0));
+
+    const rawName = String(
+      hubAccess.display_name ||
+        authUser?.user_metadata?.full_name ||
+        authUser?.user_metadata?.name ||
+        authEmail.split('@')[0] ||
+        authEmail,
+    ).trim();
+    const displayName = rawName.slice(0, 80) || authEmail.slice(0, 80);
+
+    await syncHubStaffRow({
+      userId: String(authUser.id),
+      email: authEmail,
+      displayName,
+      isOperations,
+      isActiveStaff,
+    });
+
+    return {
+      user: {
+        user_id: String(authUser.id),
+        email: authEmail,
+        display_name: displayName,
+        role: isOperations ? 'operations' : isActiveStaff ? 'instructor' : null,
+        is_operations: isOperations,
+        is_active_staff: isActiveStaff,
+        has_staff_access: hasAttendanceAccess,
+        assigned_tracks: assignedTracks,
+        assignedTrackSlugs,
+        assignedTrackIds,
+      },
+    };
+  }
+
   async function authenticate(req) {
+    if (useHubAuth) {
+      return authenticateHub(req);
+    }
     const token = extractToken(req);
     if (!token) return { errorStatus: 401, error: 'Authentication required' };
     const claims = verifyJwt(token, jwtSecret);
@@ -190,7 +361,17 @@ export async function startServer({
   async function requireStaff(req, res) {
     const auth = await authenticate(req);
     if (auth.error) {
-      sendJson(res, auth.errorStatus, { error: auth.error });
+      sendJson(res, auth.errorStatus, {
+        error: auth.error,
+        ...(auth.code ? { code: auth.code } : {}),
+      });
+      return null;
+    }
+    if (useHubAuth && !auth.user.has_staff_access) {
+      sendJson(res, 403, {
+        error: 'No staff access assigned. Ask Operations to assign you a track from GDG Hub.',
+        code: 'NO_STAFF_ACCESS',
+      });
       return null;
     }
     return auth.user;
@@ -199,7 +380,7 @@ export async function startServer({
   async function requireOperations(req, res) {
     const user = await requireStaff(req, res);
     if (!user) return null;
-    if (user.role !== 'operations') {
+    if (useHubAuth ? !user.is_operations : user.role !== 'operations') {
       sendJson(res, 403, { error: 'Operations role required' });
       return null;
     }
@@ -267,17 +448,17 @@ export async function startServer({
 
       // Auth routes
       if (method === 'POST' && pathname === '/api/auth/signin') {
+        if (!isDevMode || process.env.NODE_ENV === 'production') {
+          sendJson(res, 403, { error: 'Password sign-in is disabled in production' });
+          return;
+        }
+
         const body = await readJsonBody(req);
         const email = String(body.email || '').trim().toLowerCase();
         const password = String(body.password || '');
 
         if (!email || !password) {
           sendJson(res, 400, { error: 'Email and password are required' });
-          return;
-        }
-
-        if (!isDevMode && !process.env.DEV_STAFF_PASSWORD) {
-          sendJson(res, 403, { error: 'Password sign-in is disabled in production' });
           return;
         }
 
@@ -327,6 +508,29 @@ export async function startServer({
       }
 
       if (method === 'GET' && pathname === '/api/me') {
+        if (useHubAuth) {
+          const auth = await authenticate(req);
+          if (auth.error) {
+            sendJson(res, auth.errorStatus, {
+              error: auth.error,
+              ...(auth.code ? { code: auth.code } : {}),
+            });
+            return;
+          }
+          const u = auth.user;
+          sendJson(res, 200, {
+            user: {
+              user_id: u.user_id,
+              email: u.email,
+              display_name: u.display_name,
+              role: u.role,
+              is_operations: u.is_operations,
+              has_staff_access: u.has_staff_access,
+              assigned_tracks: u.assigned_tracks,
+            },
+          });
+          return;
+        }
         const user = await requireStaff(req, res);
         if (!user) return;
         sendJson(res, 200, { user });
@@ -337,7 +541,22 @@ export async function startServer({
       if (method === 'GET' && pathname === '/api/tracks') {
         const user = await requireStaff(req, res);
         if (!user) return;
-        const tracks = await service.listTracksForUser(user);
+        let tracks;
+        if (useHubAuth) {
+          const allTracks = await service.listTracksForUser({ ...user, role: 'operations' });
+          tracks = user.is_operations
+            ? allTracks
+            : allTracks
+                .filter((t) => {
+                  if (!t.enabled) return false;
+                  const id = String(t.id || '');
+                  const slug = String(t.slug || '').toLowerCase();
+                  return user.assignedTrackIds.has(id) || (Boolean(slug) && user.assignedTrackSlugs.has(slug));
+                })
+                .map((t) => ({ ...t, assigned_instructors: [] }));
+        } else {
+          tracks = await service.listTracksForUser(user);
+        }
         sendJson(res, 200, { tracks });
         return;
       }
@@ -348,15 +567,39 @@ export async function startServer({
         if (!user) return;
         const trackId = match[1];
         assertUuid(trackId, 'track ID');
-        const allowed = await service.userCanAccessTrack(user, trackId);
-        if (!allowed) {
-          sendJson(res, 403, { error: 'You do not have access to this track' });
-          return;
+        if (useHubAuth) {
+          const trackRes = await db.query(
+            `select id, slug, enabled from public.tracks where id = $1 limit 1`,
+            [trackId],
+          );
+          const trackRow = trackRes.rows[0];
+          if (!trackRow) {
+            sendJson(res, user.is_operations ? 404 : 403, {
+              error: user.is_operations ? 'Track not found' : 'You do not have access to this track',
+            });
+            return;
+          }
+          const allowed =
+            user.is_operations ||
+            (Boolean(trackRow.enabled) &&
+              (user.assignedTrackIds.has(String(trackRow.id)) ||
+                user.assignedTrackSlugs.has(String(trackRow.slug || '').toLowerCase())));
+          if (!allowed) {
+            sendJson(res, 403, { error: 'You do not have access to this track' });
+            return;
+          }
+        } else {
+          const allowed = await service.userCanAccessTrack(user, trackId);
+          if (!allowed) {
+            sendJson(res, 403, { error: 'You do not have access to this track' });
+            return;
+          }
         }
         const periodId = url.searchParams.get('periodId') || null;
         const q = url.searchParams.get('q') || '';
         const data = await service.getTrackAttendance(trackId, { periodId, q });
-        if (user.role !== 'operations') {
+        const isOps = useHubAuth ? user.is_operations : user.role === 'operations';
+        if (!isOps) {
           data.students = data.students.map(({ roster_email, ...rest }) => ({
             ...rest,
             roster_matched: rest.roster_status === 'valid' && Boolean(roster_email),

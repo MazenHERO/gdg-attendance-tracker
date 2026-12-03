@@ -300,6 +300,8 @@ export function renderSyncAndTracksView({
   const tracksPanel = document.createElement('section');
   tracksPanel.className = 'panel stack';
   const defaultSheetId = track?.spreadsheet_id || config.googleSheetId || '';
+  const hubBaseUrl = String(config?.hubUrl || 'https://mazenhero.github.io/gdg-aastmt-hub/').replace(/#.*$/, '');
+  const manageInstructorsUrl = `${hubBaseUrl}#manage-instructors`;
   tracksPanel.innerHTML = `
     <div class="panel-head">
       <div>
@@ -309,8 +311,18 @@ export function renderSyncAndTracksView({
         </p>
       </div>
       <div class="row-wrap">
+        <a class="btn secondary small-btn" href="${escapeHtml(manageInstructorsUrl)}" target="_blank" rel="noopener">Manage instructors</a>
         <button id="btn-fetch-tabs" class="secondary small-btn" type="button">Fetch Workbook Tabs</button>
       </div>
+    </div>
+    <div class="subcard between-wrap">
+      <div>
+        <strong>Instructor Access &amp; Invitations</strong>
+        <p class="muted small" style="margin:2px 0 0;">
+          Invite instructors and assign or revoke their track permissions in GDG Hub. Revocations take effect immediately.
+        </p>
+      </div>
+      <a class="btn secondary small-btn" href="${escapeHtml(manageInstructorsUrl)}" target="_blank" rel="noopener">Manage instructors in GDG Hub</a>
     </div>
     <div class="table-wrap">
       <table>

@@ -11,6 +11,9 @@ const DEFAULT_SPREADSHEET_ID = '1q-JL4tmF_ZGtV3y5Ai5ZfZowXfgQgRQJ4797pWYRX50';
 const SHEETS_READONLY_SCOPE = 'https://www.googleapis.com/auth/spreadsheets.readonly';
 const DEFAULT_TOKEN_URI = 'https://oauth2.googleapis.com/token';
 const SHEETS_API_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
+const HUB_SUPABASE_URL = (Deno.env.get('HUB_SUPABASE_URL') || 'https://chrtqjkiisonqyfovcih.supabase.co').replace(/\/+$/, '');
+const HUB_SUPABASE_PUBLISHABLE_KEY =
+  Deno.env.get('HUB_SUPABASE_PUBLISHABLE_KEY') || 'sb_publishable_zvszN9bdzb_WlrkhrKlzug_bR9xamoX';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const STUDENT_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,39}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -23,9 +26,11 @@ const CORS_HEADERS = {
 
 class HttpError extends Error {
   statusCode: number;
-  constructor(statusCode: number, message: string) {
+  code: string | null;
+  constructor(statusCode: number, message: string, code: string | null = null) {
     super(message);
     this.statusCode = statusCode;
+    this.code = code;
   }
 }
 
@@ -347,47 +352,214 @@ async function dbRequest(path: string, init: RequestInit = {}) {
   return data;
 }
 
-async function authenticateStaff(req: Request) {
-  const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? '';
-  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
-  const auth = req.headers.get('Authorization') || '';
-  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-  if (!token) {
-    throw new HttpError(401, 'Authentication required');
-  }
+type HubAssignedTrack = {
+  slug?: string;
+  attendance_track_id?: string | null;
+  [key: string]: unknown;
+};
 
-  const userRes = await fetch(`${supabaseUrl}/auth/v1/user`, {
-    headers: {
-      apikey: serviceRoleKey,
-      Authorization: `Bearer ${token}`,
-    },
-  });
-  if (!userRes.ok) {
-    throw new HttpError(401, 'Invalid or expired session');
-  }
+type HubUser = {
+  user_id: string;
+  email: string;
+  display_name: string;
+  role: 'operations' | 'instructor' | null;
+  is_operations: boolean;
+  is_active_staff: boolean;
+  has_staff_access: boolean;
+  assigned_tracks: HubAssignedTrack[];
+  assignedTrackSlugs: Set<string>;
+  assignedTrackIds: Set<string>;
+};
 
-  const authUser = await userRes.json();
-  const authEmail = String(authUser?.email || '').trim().toLowerCase();
-  if (!authEmail) {
-    throw new HttpError(403, 'Signed-in account has no verified email');
-  }
-
-  const staffRows = (await dbRequest('staff?active=eq.true&select=user_id,email,display_name,role,active')) as Array<{
+async function syncAttendanceStaffRow({
+  userId,
+  email,
+  displayName,
+  isOperations,
+  isActiveStaff,
+}: {
+  userId: string;
+  email: string;
+  displayName: string;
+  isOperations: boolean;
+  isActiveStaff: boolean;
+}) {
+  const staffRows = (await dbRequest('staff?select=user_id,email,display_name,role,active')) as Array<{
     user_id: string;
     email: string;
     display_name: string;
     role: 'instructor' | 'operations';
     active: boolean;
   }>;
-  const staff = staffRows.find((s) => String(s.email || '').trim().toLowerCase() === authEmail);
-  if (!staff) {
-    throw new HttpError(403, 'Your email is not authorized as GDG staff. Ask Operations to grant access.');
+
+  if (!isActiveStaff) {
+    const matching = staffRows.filter(
+      (s) =>
+        Boolean(s.active) &&
+        (s.user_id === userId || String(s.email || '').trim().toLowerCase() === email),
+    );
+    for (const row of matching) {
+      await dbRequest(`staff?user_id=eq.${encodeURIComponent(row.user_id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          active: false,
+          updated_at: new Date().toISOString(),
+        }),
+      }).catch(() => {});
+    }
+    return;
   }
-  return staff;
+
+  const nextRole: 'operations' | 'instructor' = isOperations ? 'operations' : 'instructor';
+  const legacyConflict = staffRows.find(
+    (s) => String(s.email || '').trim().toLowerCase() === email && s.user_id !== userId,
+  );
+  if (legacyConflict) {
+    await dbRequest(`staff?user_id=eq.${encodeURIComponent(legacyConflict.user_id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        email: `legacy+${legacyConflict.user_id}@gdg-aastmt.invalid`,
+        active: false,
+        updated_at: new Date().toISOString(),
+      }),
+    });
+  }
+
+  const existing = staffRows.find((s) => s.user_id === userId);
+  if (
+    existing &&
+    String(existing.email || '').trim().toLowerCase() === email &&
+    existing.display_name === displayName &&
+    existing.role === nextRole &&
+    existing.active === true
+  ) {
+    return;
+  }
+
+  await dbRequest('staff?on_conflict=user_id', {
+    method: 'POST',
+    headers: { Prefer: 'resolution=merge-duplicates' },
+    body: JSON.stringify({
+      user_id: userId,
+      email,
+      display_name: displayName,
+      role: nextRole,
+      active: true,
+      updated_at: new Date().toISOString(),
+    }),
+  });
 }
 
-function requireOperations(user: { role: string }) {
-  if (user.role !== 'operations') {
+async function authenticateHubUser(req: Request): Promise<HubUser> {
+  const auth = req.headers.get('Authorization') || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  if (!token) {
+    throw new HttpError(401, 'Authentication required');
+  }
+
+  let userRes: Response;
+  try {
+    userRes = await fetch(`${HUB_SUPABASE_URL}/auth/v1/user`, {
+      headers: {
+        apikey: HUB_SUPABASE_PUBLISHABLE_KEY,
+        Authorization: `Bearer ${token}`,
+      },
+    });
+  } catch {
+    throw new HttpError(502, 'Unable to reach GDG Hub authentication service');
+  }
+  if (!userRes.ok) {
+    throw new HttpError(401, 'Invalid or expired session');
+  }
+
+  const authUser = await userRes.json().catch(() => null);
+  const authEmail = String(authUser?.email || '').trim().toLowerCase();
+  if (!authUser?.id || !authUser?.email_confirmed_at || !authEmail) {
+    throw new HttpError(403, 'Signed-in account has no verified email');
+  }
+
+  let rpcRes: Response;
+  try {
+    rpcRes = await fetch(`${HUB_SUPABASE_URL}/rest/v1/rpc/my_hub_access`, {
+      method: 'POST',
+      headers: {
+        apikey: HUB_SUPABASE_PUBLISHABLE_KEY,
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: '{}',
+    });
+  } catch {
+    throw new HttpError(502, 'Unable to verify GDG Hub staff permissions');
+  }
+  if (!rpcRes.ok) {
+    const txt = await rpcRes.text().catch(() => '');
+    throw new HttpError(502, `Failed to verify GDG Hub permissions (${rpcRes.status}): ${txt.slice(0, 160)}`);
+  }
+
+  const rawRpc = await rpcRes.json().catch(() => null);
+  const hubAccess = Array.isArray(rawRpc) ? rawRpc[0] : rawRpc;
+  if (!hubAccess || typeof hubAccess !== 'object') {
+    throw new HttpError(502, 'Invalid GDG Hub permissions response');
+  }
+
+  const isOperations = Boolean((hubAccess as Record<string, unknown>).is_operations);
+  const isActiveStaff = Boolean((hubAccess as Record<string, unknown>).is_active_staff);
+  const assignedTracksRaw = (hubAccess as Record<string, unknown>).assigned_tracks;
+  const assignedTracks: HubAssignedTrack[] = Array.isArray(assignedTracksRaw) ? assignedTracksRaw : [];
+
+  const assignedTrackSlugs = new Set(
+    assignedTracks.map((t) => String(t?.slug || '').toLowerCase()).filter(Boolean),
+  );
+  const assignedTrackIds = new Set(
+    assignedTracks.map((t) => String(t?.attendance_track_id || '')).filter(Boolean),
+  );
+  const hasAttendanceAccess =
+    isOperations || (isActiveStaff && (assignedTrackSlugs.size > 0 || assignedTrackIds.size > 0));
+
+  const rawName = String(
+    (hubAccess as Record<string, unknown>).display_name ||
+      authUser?.user_metadata?.full_name ||
+      authUser?.user_metadata?.name ||
+      authEmail.split('@')[0] ||
+      authEmail,
+  ).trim();
+  const displayName = rawName.slice(0, 80) || authEmail.slice(0, 80);
+
+  if (isActiveStaff) {
+    await syncAttendanceStaffRow({
+      userId: String(authUser.id),
+      email: authEmail,
+      displayName,
+      isOperations,
+      isActiveStaff,
+    });
+  } else {
+    await syncAttendanceStaffRow({
+      userId: String(authUser.id),
+      email: authEmail,
+      displayName,
+      isOperations: false,
+      isActiveStaff: false,
+    }).catch(() => {});
+  }
+
+  return {
+    user_id: String(authUser.id),
+    email: authEmail,
+    display_name: displayName,
+    role: isOperations ? 'operations' : isActiveStaff ? 'instructor' : null,
+    is_operations: isOperations,
+    is_active_staff: isActiveStaff,
+    has_staff_access: hasAttendanceAccess,
+    assigned_tracks: assignedTracks,
+    assignedTrackSlugs,
+    assignedTrackIds,
+  };
+}
+
+function requireOperations(user: HubUser) {
+  if (!user.is_operations) {
     throw new HttpError(403, 'Operations role required');
   }
 }
@@ -462,17 +634,26 @@ async function ensureOpenIssue({
   return inserted[0]?.id || null;
 }
 
-async function userCanAccessTrack(user: { user_id: string; role: string }, trackId: string): Promise<boolean> {
-  if (user.role === 'operations') return true;
-  const rows = (await dbRequest(
-    `track_instructors?track_id=eq.${encodeURIComponent(trackId)}&staff_id=eq.${encodeURIComponent(user.user_id)}&limit=1`,
-  )) as unknown[];
-  if (rows.length === 0) return false;
-  const tracks = (await dbRequest(`tracks?id=eq.${encodeURIComponent(trackId)}&enabled=eq.true&limit=1`)) as unknown[];
-  return tracks.length > 0;
+function userCanAccessTrack(user: HubUser, track: Record<string, unknown> | null | undefined): boolean {
+  if (!track) return false;
+  if (user.is_operations) return true;
+  if (!track.enabled) return false;
+  const id = String(track.id || '');
+  const slug = String(track.slug || '').toLowerCase();
+  return user.assignedTrackIds.has(id) || (Boolean(slug) && user.assignedTrackSlugs.has(slug));
 }
 
-async function listTracksForUser(user: { user_id: string; role: string }) {
+async function listTracksForUser(user: HubUser) {
+  if (!user.is_operations) {
+    const tracks = (await dbRequest('tracks?order=created_at.asc')) as Array<Record<string, unknown>>;
+    return tracks
+      .filter((t) => userCanAccessTrack(user, t))
+      .map((t) => ({
+        ...t,
+        assigned_instructors: [],
+      }));
+  }
+
   const [tracks, assignments, staffList] = await Promise.all([
     dbRequest('tracks?order=created_at.asc') as Promise<Array<Record<string, unknown>>>,
     dbRequest('track_instructors?select=track_id,staff_id') as Promise<Array<{ track_id: string; staff_id: string }>>,
@@ -488,16 +669,10 @@ async function listTracksForUser(user: { user_id: string; role: string }) {
     instructorsByTrack.get(a.track_id)!.push(st);
   }
 
-  const allowedIds = new Set(
-    assignments.filter((a) => a.staff_id === user.user_id).map((a) => a.track_id),
-  );
-
-  return tracks
-    .filter((t) => user.role === 'operations' || (Boolean(t.enabled) && allowedIds.has(String(t.id))))
-    .map((t) => ({
-      ...t,
-      assigned_instructors: instructorsByTrack.get(String(t.id)) || [],
-    }));
+  return tracks.map((t) => ({
+    ...t,
+    assigned_instructors: instructorsByTrack.get(String(t.id)) || [],
+  }));
 }
 
 async function nextIdempotencyKey(trackId: string, periodId: string, studentCode: string, emailKind: string) {
@@ -799,12 +974,30 @@ Deno.serve(async (req: Request): Promise<Response> => {
       return jsonResponse({ error: 'Route not found' }, 404);
     }
 
-    const user = await authenticateStaff(req);
+    const user = await authenticateHubUser(req);
     const sheetsClient = createGoogleSheetsClient(Deno.env.get('GOOGLE_SERVICE_ACCOUNT_JSON') || '');
     const emailClient = createEmailClient();
 
     if (method === 'GET' && pathname === '/api/me') {
-      return jsonResponse({ user });
+      return jsonResponse({
+        user: {
+          user_id: user.user_id,
+          email: user.email,
+          display_name: user.display_name,
+          role: user.role,
+          is_operations: user.is_operations,
+          has_staff_access: user.has_staff_access,
+          assigned_tracks: user.assigned_tracks,
+        },
+      });
+    }
+
+    if (!user.has_staff_access) {
+      throw new HttpError(
+        403,
+        'No staff access assigned. Ask Operations to assign you a track from GDG Hub.',
+        'NO_STAFF_ACCESS',
+      );
     }
 
     if (method === 'GET' && pathname === '/api/tracks') {
@@ -815,16 +1008,22 @@ Deno.serve(async (req: Request): Promise<Response> => {
     let match = pathname.match(/^\/api\/tracks\/([^/]+)\/attendance$/);
     if (method === 'GET' && match) {
       const trackId = assertUuid(match[1], 'track ID');
-      if (!(await userCanAccessTrack(user, trackId))) {
+      const tracks = (await dbRequest(
+        `tracks?id=eq.${encodeURIComponent(trackId)}&limit=1`,
+      )) as Array<Record<string, unknown>>;
+      if (!tracks[0]) {
+        if (user.is_operations) throw new HttpError(404, 'Track not found');
+        throw new HttpError(403, 'You do not have access to this track');
+      }
+      if (!userCanAccessTrack(user, tracks[0])) {
         throw new HttpError(403, 'You do not have access to this track');
       }
 
       const periodId = url.searchParams.get('periodId') || (await getActivePeriod()).id;
       const q = String(url.searchParams.get('q') || '').trim().toLowerCase();
 
-      const [tracks, periods, sessions, stateRows, recordRows, rosterRows, deliveryRows, reviewRows, syncRuns, openIssues] =
+      const [periods, sessions, stateRows, recordRows, rosterRows, deliveryRows, reviewRows, syncRuns, openIssues] =
         await Promise.all([
-          dbRequest(`tracks?id=eq.${encodeURIComponent(trackId)}&limit=1`) as Promise<Array<Record<string, unknown>>>,
           dbRequest(`attendance_periods?id=eq.${encodeURIComponent(periodId)}&limit=1`) as Promise<Array<Record<string, unknown>>>,
           dbRequest(`track_sessions?track_id=eq.${encodeURIComponent(trackId)}&period_id=eq.${encodeURIComponent(periodId)}&order=col_index.asc`) as Promise<Array<Record<string, unknown>>>,
           dbRequest(`student_track_state?track_id=eq.${encodeURIComponent(trackId)}&period_id=eq.${encodeURIComponent(periodId)}&order=absence_count.desc,student_code.asc`) as Promise<Array<Record<string, unknown>>>,
@@ -836,7 +1035,6 @@ Deno.serve(async (req: Request): Promise<Response> => {
           dbRequest(`roster_issues?track_id=eq.${encodeURIComponent(trackId)}&resolved=eq.false&order=created_at.desc`) as Promise<Array<Record<string, unknown>>>,
         ]);
 
-      if (!tracks[0]) throw new HttpError(404, 'Track not found');
       if (!periods[0]) throw new HttpError(404, 'Attendance period not found');
 
       const rosterByCode = new Map(rosterRows.map((r) => [r.student_code, r]));
@@ -868,7 +1066,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
             dismissal_review_id: dr?.id || null,
             marks: marksByCode.get(code) || {},
           };
-          if (user.role === 'operations') {
+          if (user.is_operations) {
             return { ...base, roster_email: roster?.email || null };
           }
           return {
@@ -1777,7 +1975,10 @@ Deno.serve(async (req: Request): Promise<Response> => {
     return jsonResponse({ error: 'Route not found' }, 404);
   } catch (err) {
     if (err instanceof HttpError) {
-      return jsonResponse({ error: err.message }, err.statusCode);
+      return jsonResponse(
+        { error: err.message, ...(err.code ? { code: err.code } : {}) },
+        err.statusCode,
+      );
     }
     const msg = err instanceof Error ? err.message : 'Internal server error';
     return jsonResponse({ error: msg }, 500);

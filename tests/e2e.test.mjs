@@ -5,6 +5,7 @@ import { startServer } from '../src/server.js';
 import { createEmailProvider } from '../src/email/provider.js';
 import { DEV_PASSWORD } from '../src/db/client.js';
 import { parseCsvGrid } from '../src/import/csv.js';
+import { buildHubSignInUrl } from '../public/js/api.js';
 
 async function startTestApp({ sheetsClient } = {}) {
   const emailProvider = createEmailProvider({ mode: 'memory_test' });
@@ -1013,5 +1014,265 @@ describe('E2E Suite: Bonus Safety Checks', () => {
     } finally {
       await app.close();
     }
+  });
+});
+
+describe('E2E Suite: Hub Auth & Live Track Authorization', () => {
+  test('disables /api/auth/signin in production even if DEV_STAFF_PASSWORD is set', async () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevDevPw = process.env.DEV_STAFF_PASSWORD;
+    process.env.NODE_ENV = 'production';
+    process.env.DEV_STAFF_PASSWORD = 'override-attempt-password';
+
+    const app = await startServer({
+      port: 0,
+      emailProvider: createEmailProvider({ mode: 'memory_test' }),
+      quiet: true,
+      hubAuth: true,
+      verifyHubToken: async () => null,
+    });
+    try {
+      const res = await fetch(`${app.address}/api/auth/signin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'ops@gdg.test', password: 'override-attempt-password' }),
+      });
+      const data = await res.json();
+      assert.equal(res.status, 403);
+      assert.match(data.error, /disabled in production/i);
+    } finally {
+      await app.close();
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+      if (prevDevPw === undefined) delete process.env.DEV_STAFF_PASSWORD;
+      else process.env.DEV_STAFF_PASSWORD = prevDevPw;
+    }
+  });
+
+  test('enforces Hub track scoping, hides roster_email, and immediately revokes removed instructor without affecting peers', async () => {
+    const tokens = new Map([
+      [
+        'ops-token',
+        {
+          authUser: {
+            id: '11111111-1111-4111-8111-111111111111',
+            email: 'hub-ops@gdg.test',
+            email_confirmed_at: '2026-10-01T00:00:00Z',
+          },
+          hubAccess: {
+            display_name: 'Hub Ops',
+            is_operations: true,
+            is_active_staff: true,
+            assigned_tracks: [],
+          },
+        },
+      ],
+      [
+        'robotics-inst-1',
+        {
+          authUser: {
+            id: '22222222-2222-4222-8222-222222222222',
+            email: 'robotics1@gdg.test',
+            email_confirmed_at: '2026-10-01T00:00:00Z',
+          },
+          hubAccess: {
+            display_name: 'Robotics One',
+            is_operations: false,
+            is_active_staff: true,
+            assigned_tracks: [{ slug: 'robotics', attendance_track_id: null }],
+          },
+        },
+      ],
+      [
+        'robotics-inst-2',
+        {
+          authUser: {
+            id: '33333333-3333-4333-8333-333333333333',
+            email: 'robotics2@gdg.test',
+            email_confirmed_at: '2026-10-01T00:00:00Z',
+          },
+          hubAccess: {
+            display_name: 'Robotics Two',
+            is_operations: false,
+            is_active_staff: true,
+            assigned_tracks: [{ slug: 'robotics', attendance_track_id: null }],
+          },
+        },
+      ],
+    ]);
+
+    const app = await startServer({
+      port: 0,
+      emailProvider: createEmailProvider({ mode: 'memory_test' }),
+      quiet: true,
+      hubAuth: true,
+      verifyHubToken: async (token) => tokens.get(token) || null,
+    });
+
+    async function api(path, { method = 'GET', token = null, body = undefined } = {}) {
+      const headers = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+      if (body !== undefined) headers['Content-Type'] = 'application/json';
+      const res = await fetch(`${app.address}${path}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      const data = await res.json();
+      return { status: res.status, data };
+    }
+
+    try {
+      // Operations creates an enabled Robotics track and syncs a student
+      const createRes = await api('/api/tracks', {
+        method: 'POST',
+        token: 'ops-token',
+        body: { name: 'Robotics', sheetGid: '555555', enabled: true },
+      });
+      assert.equal(createRes.status, 201);
+      const roboticsTrack = createRes.data.track;
+      assert.equal(roboticsTrack.slug, 'robotics');
+
+      const tracksOpsRes = await api('/api/tracks', { token: 'ops-token' });
+      assert.equal(tracksOpsRes.status, 200);
+      const fullStackTrack = tracksOpsRes.data.tracks.find((t) => t.slug === 'full-stack');
+      assert.ok(fullStackTrack);
+
+      await api('/api/roster/import', {
+        method: 'POST',
+        token: 'ops-token',
+        body: {
+          csvText: 'Student ID,Full Name,Email\n00901,Omar Ali,omar.ali@example.test',
+          fileName: 'roster.csv',
+        },
+      });
+      await api(`/api/tracks/${roboticsTrack.id}/sync`, {
+        method: 'POST',
+        token: 'ops-token',
+        body: {
+          source: 'csv',
+          csvText: buildTrackCsv({
+            sessions: makeHeldSessions(1),
+            rows: [{ code: '00901', name: 'Omar Ali', marks: ['Present'] }],
+          }),
+        },
+      });
+
+      // Robotics instructor 1 sees only Robotics, can read Robotics without roster_email, gets 403 on Full Stack
+      const inst1Tracks = await api('/api/tracks', { token: 'robotics-inst-1' });
+      assert.equal(inst1Tracks.status, 200);
+      assert.deepEqual(
+        inst1Tracks.data.tracks.map((t) => t.slug),
+        ['robotics'],
+      );
+
+      const inst1Robotics = await api(`/api/tracks/${roboticsTrack.id}/attendance`, { token: 'robotics-inst-1' });
+      assert.equal(inst1Robotics.status, 200);
+      assert.equal(inst1Robotics.data.students.length, 1);
+      assert.equal(Object.hasOwn(inst1Robotics.data.students[0], 'roster_email'), false);
+      assert.equal(inst1Robotics.data.students[0].roster_matched, true);
+
+      const inst1FullStack = await api(`/api/tracks/${fullStackTrack.id}/attendance`, { token: 'robotics-inst-1' });
+      assert.equal(inst1FullStack.status, 403);
+
+      // Revoke Robotics from instructor 1 in Hub -> immediate 403 on very next request, while instructor 2 keeps access
+      tokens.get('robotics-inst-1').hubAccess = {
+        display_name: 'Robotics One',
+        is_operations: false,
+        is_active_staff: false,
+        assigned_tracks: [],
+      };
+
+      const revokedMe = await api('/api/me', { token: 'robotics-inst-1' });
+      assert.equal(revokedMe.status, 200);
+      assert.equal(revokedMe.data.user.has_staff_access, false);
+
+      const revokedTracks = await api('/api/tracks', { token: 'robotics-inst-1' });
+      assert.equal(revokedTracks.status, 403);
+      assert.equal(revokedTracks.data.code, 'NO_STAFF_ACCESS');
+
+      const revokedAtt = await api(`/api/tracks/${roboticsTrack.id}/attendance`, { token: 'robotics-inst-1' });
+      assert.equal(revokedAtt.status, 403);
+
+      const inst2Tracks = await api('/api/tracks', { token: 'robotics-inst-2' });
+      assert.equal(inst2Tracks.status, 200);
+      assert.deepEqual(
+        inst2Tracks.data.tracks.map((t) => t.slug),
+        ['robotics'],
+      );
+      const inst2Att = await api(`/api/tracks/${roboticsTrack.id}/attendance`, { token: 'robotics-inst-2' });
+      assert.equal(inst2Att.status, 200);
+      assert.equal(inst2Att.data.students.length, 1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('returns has_staff_access: false on /api/me and 403 NO_STAFF_ACCESS on track endpoints for unassigned user', async () => {
+    const app = await startServer({
+      port: 0,
+      emailProvider: createEmailProvider({ mode: 'memory_test' }),
+      quiet: true,
+      hubAuth: true,
+      verifyHubToken: async (token) => {
+        if (token === 'unassigned-token') {
+          return {
+            authUser: {
+              id: '44444444-4444-4444-8444-444444444444',
+              email: 'member@gdg.test',
+              email_confirmed_at: '2026-10-01T00:00:00Z',
+            },
+            hubAccess: {
+              display_name: 'Regular Member',
+              is_operations: false,
+              is_active_staff: false,
+              assigned_tracks: [],
+            },
+          };
+        }
+        return null;
+      },
+    });
+
+    try {
+      const meRes = await fetch(`${app.address}/api/me`, {
+        headers: { Authorization: 'Bearer unassigned-token' },
+      });
+      const meData = await meRes.json();
+      assert.equal(meRes.status, 200);
+      assert.equal(meData.user.email, 'member@gdg.test');
+      assert.equal(meData.user.role, null);
+      assert.equal(meData.user.has_staff_access, false);
+
+      const tracksRes = await fetch(`${app.address}/api/tracks`, {
+        headers: { Authorization: 'Bearer unassigned-token' },
+      });
+      const tracksData = await tracksRes.json();
+      assert.equal(tracksRes.status, 403);
+      assert.equal(tracksData.code, 'NO_STAFF_ACCESS');
+
+      const attRes = await fetch(`${app.address}/api/tracks/00000000-0000-0000-0000-000000000001/attendance`, {
+        headers: { Authorization: 'Bearer unassigned-token' },
+      });
+      const attData = await attRes.json();
+      assert.equal(attRes.status, 403);
+      assert.equal(attData.code, 'NO_STAFF_ACCESS');
+    } finally {
+      await app.close();
+    }
+  });
+
+  test('buildHubSignInUrl strips hashes and token params from returnTo while preserving track query', () => {
+    const url = buildHubSignInUrl(
+      'https://mazenhero.github.io/gdg-aastmt-hub/#old-hash',
+      'https://mazenhero.github.io/gdg-attendance-tracker/?track=robotics&access_token=leak&refresh_token=r#access_token=secret&type=recovery',
+    );
+    const parsed = new URL(url);
+    assert.equal(parsed.origin + parsed.pathname, 'https://mazenhero.github.io/gdg-aastmt-hub/');
+    assert.equal(parsed.hash, '');
+    assert.equal(
+      parsed.searchParams.get('returnTo'),
+      'https://mazenhero.github.io/gdg-attendance-tracker/?track=robotics',
+    );
   });
 });
