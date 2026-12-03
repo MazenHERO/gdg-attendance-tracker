@@ -1,0 +1,11 @@
+node_modules/
+dist/
+dev/.data/
+.env
+.env.*
+*.local.*
+*service-account*.json
+*.roster.csv
+*-export-*.csv
+rosters/
+exports/

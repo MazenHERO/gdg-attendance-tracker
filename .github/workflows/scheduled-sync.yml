@@ -1,0 +1,21 @@
+name: Scheduled Attendance Sync & Warning Dispatch
+
+on:
+  schedule:
+    - cron: "0 */2 * * *"
+  workflow_dispatch:
+
+jobs:
+  sync:
+    if: ${{ vars.ATTENDANCE_WORKER_URL != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger scheduled attendance worker
+        env:
+          WORKER_URL: ${{ vars.ATTENDANCE_WORKER_URL }}
+          WORKER_SECRET: ${{ secrets.ATTENDANCE_WORKER_SECRET }}
+        run: |
+          curl --fail --show-error --silent -X POST "$WORKER_URL" \
+            -H "Authorization: Bearer $WORKER_SECRET" \
+            -H "Content-Type: application/json" \
+            -d '{"source":"github_cron"}'

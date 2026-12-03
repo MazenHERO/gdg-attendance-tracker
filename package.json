@@ -1,0 +1,18 @@
+{
+  "name": "gdg-attendance-tracker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "GDG AASTMT attendance tracker with Google Sheet sync, absence counting, automated warnings, and dismissal review.",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "dev": "node src/server.js",
+    "sync": "node src/jobs/sync-and-dispatch.js",
+    "test": "node --test tests/",
+    "build": "node scripts/build.mjs"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.3.0"
+  }
+}
