@@ -20,6 +20,8 @@ const THEME_STORAGE_KEY = 'gdg-app-theme';
 
 const config = {
   apiUrl: '',
+  supabaseUrl: '',
+  supabaseKey: '',
   hubUrl: 'https://mazenhero.github.io/gdg-aastmt-hub/',
   environment: 'Production',
   googleSheetId: '1q-JL4tmF_ZGtV3y5Ai5ZfZowXfgQgRQJ4797pWYRX50',
@@ -28,7 +30,11 @@ const config = {
   ...(globalThis.__APP_CONFIG__ || {}),
 };
 
-const api = createApiClient({ baseUrl: config.apiUrl });
+const api = createApiClient({
+  baseUrl: config.apiUrl,
+  supabaseUrl: config.supabaseUrl,
+  supabaseKey: config.supabaseKey,
+});
 
 const els = {
   backToHub: document.getElementById('back-to-hub'),
@@ -241,8 +247,8 @@ function renderSignIn() {
   card.innerHTML = `
     <div>
       <div class="spectrum"><i></i><i></i><i></i><i></i></div>
-      <h1>Staff Sign In</h1>
-      <p class="muted" style="margin:0;">
+      <h1 id="auth-heading">Staff Sign In</h1>
+      <p id="auth-subtitle" class="muted" style="margin:0;">
         Sign in with your GDG AASTMT staff account to review track attendance, missing records, and automated warnings.
       </p>
     </div>
@@ -253,10 +259,16 @@ function renderSignIn() {
       </label>
       <label class="field">
         <span>Password</span>
-        <input id="signin-password" name="password" type="password" autocomplete="current-password" required placeholder="••••••••">
+        <input id="signin-password" name="password" type="password" autocomplete="current-password" required minlength="6" placeholder="••••••••">
       </label>
       <button id="signin-submit" class="primary" type="submit">Sign In</button>
     </form>
+    ${api.isSupabaseAuth && !showDevQuickFill ? `
+      <div class="between-wrap small">
+        <button id="toggle-signup-mode" class="quiet small-btn" type="button">First time? Create account</button>
+        <button id="forgot-password-btn" class="quiet small-btn" type="button">Forgot / Reset password</button>
+      </div>
+    ` : ''}
     ${showDevQuickFill ? `
       <div class="subcard">
         <span class="small muted"><strong>Local Dev Quick-Fill</strong></span>
@@ -270,6 +282,44 @@ function renderSignIn() {
       </div>
     ` : ''}
   `;
+
+  let signUpMode = false;
+  if (api.isSupabaseAuth && !showDevQuickFill) {
+    card.querySelector('#toggle-signup-mode')?.addEventListener('click', () => {
+      signUpMode = !signUpMode;
+      const heading = card.querySelector('#auth-heading');
+      const subtitle = card.querySelector('#auth-subtitle');
+      const submitBtn = card.querySelector('#signin-submit');
+      const toggleBtn = card.querySelector('#toggle-signup-mode');
+      const pwInput = card.querySelector('#signin-password');
+      if (heading) heading.textContent = signUpMode ? 'Create Staff Password' : 'Staff Sign In';
+      if (subtitle) {
+        subtitle.textContent = signUpMode
+          ? 'Use the email already authorized by GDG AASTMT Operations to set your password.'
+          : 'Sign in with your GDG AASTMT staff account to review track attendance, missing records, and automated warnings.';
+      }
+      if (submitBtn) submitBtn.textContent = signUpMode ? 'Create Account' : 'Sign In';
+      if (toggleBtn) toggleBtn.textContent = signUpMode ? 'Already have a password? Sign In' : 'First time? Create account';
+      if (pwInput) pwInput.setAttribute('autocomplete', signUpMode ? 'new-password' : 'current-password');
+    });
+
+    card.querySelector('#forgot-password-btn')?.addEventListener('click', async () => {
+      const emailInput = card.querySelector('#signin-email');
+      const email = String(emailInput?.value || '').trim();
+      if (!email) {
+        showToast('Enter your staff email first, then click Forgot / Reset password.', 'error');
+        emailInput?.focus();
+        return;
+      }
+      try {
+        const redirectTo = globalThis.location?.href?.split('#')[0] || '';
+        await api.requestPasswordReset(email, redirectTo);
+        showToast(`Password reset email sent to ${email}.`, 'success');
+      } catch (err) {
+        showToast(err.message || 'Could not send reset email.', 'error');
+      }
+    });
+  }
 
   if (showDevQuickFill) {
     card.querySelectorAll('.dev-fill-btn').forEach((btn) => {
@@ -288,10 +338,22 @@ function renderSignIn() {
     const password = String(fd.get('password') || '');
     if (btn) btn.disabled = true;
     try {
-      const session = await api.signIn(email, password);
-      state.user = session.user;
-      await bootstrapWorkspace();
-      showToast(`Signed in as ${state.user.display_name || state.user.email}.`, 'success');
+      if (signUpMode) {
+        const redirectTo = globalThis.location?.href?.split('#')[0] || '';
+        const res = await api.signUp(email, password, redirectTo);
+        if (res.confirmationRequired) {
+          showToast(`Check ${email} to confirm your account, then sign in.`, 'success');
+        } else {
+          state.user = res.session.user;
+          await bootstrapWorkspace();
+          showToast(`Account created and signed in as ${state.user.display_name || state.user.email}.`, 'success');
+        }
+      } else {
+        const session = await api.signIn(email, password);
+        state.user = session.user;
+        await bootstrapWorkspace();
+        showToast(`Signed in as ${state.user.display_name || state.user.email}.`, 'success');
+      }
     } catch (err) {
       showToast(err.message || 'Sign-in failed.', 'error');
     } finally {
@@ -684,21 +746,83 @@ function renderApp() {
   }
 }
 
+function promptSetPasswordModal() {
+  return new Promise((resolve) => {
+    if (!els.modal || typeof els.modal.showModal !== 'function') {
+      resolve(false);
+      return;
+    }
+    els.modal.innerHTML = `
+      <form id="set-pw-form" class="stack">
+        <div class="spectrum"><i></i><i></i><i></i><i></i></div>
+        <h2>Set Staff Password</h2>
+        <p class="muted" style="margin:0;">Choose a password (minimum 6 characters) for your GDG Attendance Tracker account.</p>
+        <label class="field">
+          <span>New Password</span>
+          <input id="new-pw-input" name="password" type="password" required minlength="6" autocomplete="new-password" placeholder="••••••••">
+        </label>
+        <div class="row-wrap" style="justify-content:flex-end;">
+          <button id="cancel-set-pw" class="secondary" type="button">Cancel</button>
+          <button id="save-set-pw" class="primary" type="submit">Save Password</button>
+        </div>
+      </form>
+    `;
+    const form = els.modal.querySelector('#set-pw-form');
+    els.modal.querySelector('#cancel-set-pw')?.addEventListener('click', () => {
+      els.modal.close('cancel');
+      resolve(false);
+    });
+    form?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const btn = els.modal.querySelector('#save-set-pw');
+      const pw = String(new FormData(form).get('password') || '');
+      if (btn) btn.disabled = true;
+      try {
+        await api.setPassword(pw);
+        showToast('Password updated.', 'success');
+        els.modal.close('saved');
+        resolve(true);
+      } catch (err) {
+        showToast(err.message || 'Failed to update password.', 'error');
+        if (btn) btn.disabled = false;
+      }
+    });
+    els.modal.showModal();
+  });
+}
+
 async function init() {
   initTheme();
   if (els.backToHub && config.hubUrl) {
     els.backToHub.href = config.hubUrl;
   }
 
+  let needsPasswordPrompt = false;
+  if (api.isSupabaseAuth && globalThis.location?.hash) {
+    const urlRes = api.consumeUrlSession(globalThis.location.hash);
+    if (urlRes?.error) {
+      showToast(urlRes.error, 'error');
+    } else if (urlRes?.type === 'recovery' || urlRes?.type === 'invite') {
+      needsPasswordPrompt = true;
+    }
+    try {
+      globalThis.history?.replaceState(null, '', globalThis.location.pathname + globalThis.location.search);
+    } catch { /* ignore history restrictions */ }
+  }
+
   if (api.session?.token) {
     try {
       state.user = await api.me();
       await bootstrapWorkspace();
-    } catch {
+    } catch (err) {
       state.user = null;
+      if (err?.message) showToast(err.message, 'error');
     }
   }
   renderApp();
+  if (needsPasswordPrompt && state.user) {
+    await promptSetPasswordModal();
+  }
 }
 
 init();
