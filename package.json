@@ -9,7 +9,7 @@
   "scripts": {
     "dev": "node src/server.js",
     "sync": "node src/jobs/sync-and-dispatch.js",
-    "test": "node --test",
+    "test": "node --test \"tests/*.test.mjs\"",
     "build": "node scripts/build.mjs"
   },
   "devDependencies": {
