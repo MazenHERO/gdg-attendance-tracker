@@ -1,0 +1,16 @@
+{
+  "name": "GDG Attendance Tracker",
+  "short_name": "Attendance",
+  "description": "Staff attendance dashboard, absence warning automation, and dismissal review for GDG AASTMT.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#f6f8fc",
+  "theme_color": "#f6f8fc",
+  "icons": [
+    {
+      "src": "./gdg-mark.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
